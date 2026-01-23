@@ -11,7 +11,7 @@ import wandb
 from absl import app, flags
 from agents import agents
 from ml_collections import config_flags
-from utils.datasets import Dataset, GCDataset, HGCDataset
+from utils.datasets import Dataset, DiffusionGCDataset, GCDataset, HGCDataset
 from utils.env_utils import make_env_and_datasets
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_agent, save_agent
@@ -38,6 +38,7 @@ flags.DEFINE_float('eval_gaussian', None, 'Action Gaussian noise for evaluation.
 flags.DEFINE_integer('video_episodes', 1, 'Number of video episodes for each task.')
 flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
 flags.DEFINE_integer('eval_on_cpu', 1, 'Whether to evaluate on CPU.')
+flags.DEFINE_integer('eval_inference_steps', None, 'Number of inference steps for diffusion agents.')
 
 config_flags.DEFINE_config_file('agent', 'agents/gciql.py', lock_config=False)
 
@@ -60,6 +61,7 @@ def main(_):
     dataset_class = {
         'GCDataset': GCDataset,
         'HGCDataset': HGCDataset,
+        'DiffusionGCDataset': DiffusionGCDataset,
     }[config['dataset_class']]
     train_dataset = dataset_class(Dataset.create(**train_dataset), config)
     if val_dataset is not None:
@@ -81,6 +83,12 @@ def main(_):
         example_batch['actions'],
         config,
     )
+
+    # Initialize normalizer for diffusion agent
+    if config.get('agent_name') == 'diffusion_gcbc':
+        from utils.diffusion_utils import DiffusionNormalizer
+        normalizer = DiffusionNormalizer.create_from_dataset(train_dataset.dataset, config)
+        agent = agent.replace(normalizer=normalizer)
 
     # Restore agent.
     if FLAGS.restore_path is not None:
@@ -132,6 +140,7 @@ def main(_):
                     video_frame_skip=FLAGS.video_frame_skip,
                     eval_temperature=FLAGS.eval_temperature,
                     eval_gaussian=FLAGS.eval_gaussian,
+                    eval_inference_steps=FLAGS.eval_inference_steps,
                 )
                 renders.extend(cur_renders)
                 metric_names = ['success']

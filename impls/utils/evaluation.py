@@ -34,6 +34,8 @@ def add_to(dict_of_lists, single_dict):
         dict_of_lists[k].append(v)
 
 
+import inspect
+
 def evaluate(
     agent,
     env,
@@ -44,6 +46,7 @@ def evaluate(
     video_frame_skip=3,
     eval_temperature=0,
     eval_gaussian=None,
+    eval_inference_steps=None,
 ):
     """Evaluate the agent in the environment.
 
@@ -57,6 +60,7 @@ def evaluate(
         video_frame_skip: Number of frames to skip between renders.
         eval_temperature: Action sampling temperature.
         eval_gaussian: Standard deviation of the Gaussian noise to add to the actions.
+        eval_inference_steps: Number of inference steps for diffusion agents.
 
     Returns:
         A tuple containing the statistics, trajectories, and rendered videos.
@@ -64,6 +68,10 @@ def evaluate(
     actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
     trajs = []
     stats = defaultdict(list)
+    
+    # Check if agent supports num_inference_steps
+    sig = inspect.signature(agent.sample_actions)
+    has_inference_steps = 'num_inference_steps' in sig.parameters
 
     renders = []
     for i in trange(num_eval_episodes + num_video_episodes):
@@ -77,7 +85,16 @@ def evaluate(
         step = 0
         render = []
         while not done:
-            action = actor_fn(observations=observation, goals=goal, temperature=eval_temperature)
+            kwargs = {}
+            if has_inference_steps and eval_inference_steps is not None:
+                kwargs['num_inference_steps'] = eval_inference_steps
+            
+            action = actor_fn(
+                observations=observation,
+                goals=goal,
+                temperature=eval_temperature,
+                **kwargs
+            )
             action = np.array(action)
             if not config.get('discrete'):
                 if eval_gaussian is not None:

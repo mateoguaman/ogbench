@@ -398,3 +398,121 @@ class HGCDataset(GCDataset):
                 )
 
         return batch
+
+
+@dataclasses.dataclass
+class DiffusionGCDataset(GCDataset):
+    """Dataset class for diffusion-based goal-conditioned RL.
+
+    This class extends GCDataset to provide:
+    - Observation history sequences for temporal conditioning
+    - Action sequences (chunks) for diffusion policy prediction
+    - Goals extracted as x,y coordinates only
+
+    It reads the following additional keys from the config:
+    - n_obs_steps: Number of observation history steps.
+    - horizon: Action prediction horizon.
+    - goal_dim: Dimension of goal (default 2 for x,y).
+    """
+
+    def sample(self, batch_size, idxs=None, evaluation=False):
+        """Sample a batch with observation history and action sequences.
+
+        Args:
+            batch_size: Batch size.
+            idxs: Indices of the transitions to sample. If None, random indices are sampled.
+            evaluation: Whether to sample for evaluation.
+
+        Returns:
+            Batch dict with additional keys:
+            - obs_history: (batch, n_obs_steps, obs_dim) observation sequences
+            - action_sequences: (batch, horizon, action_dim) future action trajectories
+            - actor_goals: (batch, goal_dim) x,y goal coordinates
+        """
+        # Get base batch from parent
+        batch = super().sample(batch_size, idxs, evaluation)
+
+        # Get the indices used (if not provided, we need to track them)
+        if idxs is None:
+            # We need to sample new indices to know what was used
+            # But parent already sampled, so we'll use the batch directly
+            # For action sequences, we need the indices
+            idxs = self.dataset.get_random_idxs(batch_size)
+            # Re-sample the base batch with these indices
+            batch = super().sample(batch_size, idxs, evaluation)
+
+        n_obs_steps = self.config.get('n_obs_steps', 1)
+        horizon = self.config.get('horizon', 16)
+        goal_dim = self.config.get('goal_dim', 2)
+
+        # Get observation history
+        if n_obs_steps > 1:
+            batch['obs_history'] = self.get_observation_history(idxs, n_obs_steps)
+        else:
+            # Single observation - add time dimension
+            batch['obs_history'] = batch['observations'][:, None, :]
+
+        # Get action sequences
+        batch['action_sequences'] = self.get_action_sequences(idxs, horizon)
+
+        # Override actor_goals to be x,y only (first goal_dim dimensions)
+        # Note: parent class sets actor_goals from get_observations(actor_goal_idxs)
+        # We keep the full observation for value_goals but truncate for actor_goals
+        batch['actor_goals'] = batch['actor_goals'][:, :goal_dim] if batch['actor_goals'].ndim > 1 else batch['actor_goals']
+
+        return batch
+
+    def get_observation_history(self, idxs, n_steps):
+        """Get n_steps observations ending at idxs.
+
+        Clamps to episode start to avoid crossing episode boundaries.
+
+        Args:
+            idxs: Indices for the current timestep.
+            n_steps: Number of history steps.
+
+        Returns:
+            Array of shape (batch, n_steps, obs_dim).
+        """
+        batch_size = len(idxs)
+
+        # Get initial state indices for each trajectory
+        initial_state_idxs = self.initial_locs[np.searchsorted(self.initial_locs, idxs, side='right') - 1]
+
+        # Collect observation history
+        obs_history = []
+        for i in range(n_steps - 1, -1, -1):  # From oldest to newest
+            # Clamp to episode start
+            hist_idxs = np.maximum(idxs - i, initial_state_idxs)
+            obs_history.append(jax.tree_util.tree_map(lambda arr: arr[hist_idxs], self.dataset['observations']))
+
+        # Stack along new axis: (batch, n_steps, obs_dim)
+        return np.stack(obs_history, axis=1)
+
+    def get_action_sequences(self, idxs, horizon):
+        """Get horizon actions starting at idxs.
+
+        Clamps to episode end to avoid crossing episode boundaries.
+        Pads with the last action if at episode end.
+
+        Args:
+            idxs: Starting indices for action sequences.
+            horizon: Number of actions to collect.
+
+        Returns:
+            Array of shape (batch, horizon, action_dim).
+        """
+        batch_size = len(idxs)
+
+        # Get terminal state indices for each trajectory
+        final_state_idxs = self.terminal_locs[np.searchsorted(self.terminal_locs, idxs)]
+
+        # Collect action sequences
+        action_sequences = []
+        for i in range(horizon):
+            # Clamp to episode end
+            seq_idxs = np.minimum(idxs + i, final_state_idxs)
+            action_sequences.append(self.dataset['actions'][seq_idxs])
+
+        # Stack along new axis: (batch, horizon, action_dim)
+        return np.stack(action_sequences, axis=1)

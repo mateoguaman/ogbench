@@ -498,7 +498,7 @@ def make_maze_env(loco_env_type, maze_env_type, *args, **kwargs):
             else:
                 self.cur_goal_xy = goal_xy
             if self._ob_type == 'states':
-                self.model.geom('target').pos[:2] = goal_xy
+                self.model.geom('target').pos[:2] = self.cur_goal_xy
 
         def get_oracle_subgoal(self, start_xy, goal_xy):
             """Get the oracle subgoal for the agent.

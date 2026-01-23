@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import glob
 import os
@@ -178,6 +179,23 @@ def save_agent(agent, save_dir, epoch):
     print(f'Saved to {save_path}')
 
 
+@contextlib.contextmanager
+def patch_jax_shaped_array():
+    """Context manager to patch jax.core.ShapedArray to ignore 'named_shape'."""
+    orig_init = jax.core.ShapedArray.__init__
+    
+    def patched_init(self, *args, **kwargs):
+        kwargs.pop('named_shape', None)
+        orig_init(self, *args, **kwargs)
+        
+    jax.core.ShapedArray.__init__ = patched_init
+    try:
+        yield
+    finally:
+        jax.core.ShapedArray.__init__ = orig_init
+
+
+
 def restore_agent(agent, restore_path, restore_epoch):
     """Restore the agent from a file.
 
@@ -192,8 +210,9 @@ def restore_agent(agent, restore_path, restore_epoch):
 
     restore_path = candidates[0] + f'/params_{restore_epoch}.pkl'
 
-    with open(restore_path, 'rb') as f:
-        load_dict = pickle.load(f)
+    with patch_jax_shaped_array():
+        with open(restore_path, 'rb') as f:
+            load_dict = pickle.load(f)
 
     agent = flax.serialization.from_state_dict(agent, load_dict['agent'])
 
