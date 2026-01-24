@@ -6,3 +6,5 @@ dist/
 .DS_Store
 .idea/
 .ruff_cache/
+impls/exp/*
+data_gen_scripts/experts/humanoid/params_40000000.pkl
