@@ -1,7 +1,8 @@
 """Diffusion-based Goal-Conditioned Behavioral Cloning (GCBC) agent.
 
 This agent uses a diffusion policy to generate action sequences conditioned on
-observations and x,y goal coordinates, following the Diffusion Policy paper.
+observations and waypoint coordinates (x,y), following the Diffusion Policy paper.
+Supports conditioning on multiple trajectory waypoints for path-following tasks.
 """
 
 from typing import Any
@@ -13,6 +14,7 @@ import jax.numpy as jnp
 import ml_collections
 import optax
 from utils.diffusion_networks import ConditionalUnet1D
+from utils.dit_networks import DiT1D
 from utils.diffusion_utils import DDPMSchedule, DiffusionNormalizer
 from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
 
@@ -21,7 +23,7 @@ class DiffusionGCBCAgent(flax.struct.PyTreeNode):
     """Diffusion-based goal-conditioned behavioral cloning agent.
 
     This agent learns to denoise action sequences conditioned on observation
-    history and x,y goal coordinates.
+    history and multiple trajectory waypoints (x,y coordinates each).
     """
 
     rng: Any
@@ -62,16 +64,18 @@ class DiffusionGCBCAgent(flax.struct.PyTreeNode):
             # Single action - expand to sequence
             actions = batch['actions'][:, None, :]  # (batch, 1, action_dim)
 
-        # Get goals (x,y only)
-        goals = batch['actor_goals'][:, :self.config['goal_dim']]
+        # Multiple waypoints: (batch, num_waypoints, 2)
+        waypoints = batch['waypoints']
+        # Flatten waypoints: (batch, num_waypoints * 2)
+        waypoints_flat = waypoints.reshape(batch_size, -1)
 
         # Normalize
         obs_norm = self.normalizer.normalize_obs(obs_flat)
-        goals_norm = self.normalizer.normalize_goal(goals)
+        waypoints_norm = self.normalizer.normalize_goal(waypoints_flat)
         actions_norm = self.normalizer.normalize_action(actions)
 
-        # Build global conditioning: concat(obs_flat, goal_xy)
-        global_cond = jnp.concatenate([obs_norm, goals_norm], axis=-1)
+        # Build global conditioning: concat(obs_flat, waypoints_flat)
+        global_cond = jnp.concatenate([obs_norm, waypoints_norm], axis=-1)
 
         # Sample random timesteps
         batch_size = actions.shape[0]
@@ -113,6 +117,7 @@ class DiffusionGCBCAgent(flax.struct.PyTreeNode):
         loss, diffusion_info = self.diffusion_loss(batch, grad_params, diffusion_rng)
         for k, v in diffusion_info.items():
             info[f'diffusion/{k}'] = v
+        info['loss'] = loss
 
         return loss, info
 
@@ -180,19 +185,21 @@ class DiffusionGCBCAgent(flax.struct.PyTreeNode):
         # Flatten observation (assuming single obs, no history for now at inference)
         obs_flat = observations
 
-        # Extract x,y goal
-        if goals is not None:
-            goal_xy = goals[:, :self.config['goal_dim']]
+
+        if goals.shape[-1] == self.config['waypoint_dim']:
+            # Single waypoint (backward compatibility)
+            waypoints_flat = goals
         else:
-            # Default to zeros if no goal provided
-            goal_xy = jnp.zeros((batch_size, self.config['goal_dim']))
+            # Multiple waypoints: reshape to (batch, num_waypoints * waypoint_dim)
+            num_waypoints = self.config.get('num_waypoints', 1)
+            waypoints_flat = goals[:, :num_waypoints * self.config['waypoint_dim']]
 
         # Normalize
         obs_norm = self.normalizer.normalize_obs(obs_flat)
-        goal_norm = self.normalizer.normalize_goal(goal_xy)
+        waypoints_norm = self.normalizer.normalize_goal(waypoints_flat)
 
         # Build global conditioning
-        global_cond = jnp.concatenate([obs_norm, goal_norm], axis=-1)
+        global_cond = jnp.concatenate([obs_norm, waypoints_norm], axis=-1)
 
         # Start from pure noise
         if seed is not None:
@@ -277,27 +284,47 @@ class DiffusionGCBCAgent(flax.struct.PyTreeNode):
         # Infer dimensions
         obs_dim = ex_observations.shape[-1]
         action_dim = ex_actions.shape[-1]
-        goal_dim = config.get('goal_dim', 2)
+        waypoint_dim = config.get('waypoint_dim', 2)  # x,y per waypoint
+        num_waypoints = config.get('num_waypoints', 1)  # Number of trajectory points
         n_obs_steps = config.get('n_obs_steps', 1)
         horizon = config.get('horizon', 16)
 
-        # Store action_dim in config for sample_actions
+        # Store dims in config for sample_actions
         config = dict(config)
         config['action_dim'] = action_dim
         config['obs_dim'] = obs_dim
+        config['waypoint_dim'] = waypoint_dim
+        config['num_waypoints'] = num_waypoints
 
-        # Global conditioning dimension: flattened obs history + goal
-        global_cond_dim = obs_dim * n_obs_steps + goal_dim
+        # Global conditioning dimension: flattened obs history + all waypoints
+        global_cond_dim = obs_dim * n_obs_steps + waypoint_dim * num_waypoints
 
-        # Create diffusion network
-        diffusion_def = ConditionalUnet1D(
-            action_dim=action_dim,
-            down_dims=tuple(config.get('down_dims', (256, 512, 1024))),
-            kernel_size=config.get('kernel_size', 5),
-            n_groups=config.get('n_groups', 8),
-            cond_predict_scale=config.get('cond_predict_scale', True),
-            diffusion_step_embed_dim=config.get('diffusion_step_embed_dim', 256),
-        )
+        # Create diffusion network (supports UNet or DiT architectures)
+        network_type = config.get('network_type', 'unet')
+
+        if network_type == 'unet':
+            # Original U-Net architecture
+            diffusion_def = ConditionalUnet1D(
+                action_dim=action_dim,
+                down_dims=tuple(config.get('down_dims', (256, 512, 1024))),
+                kernel_size=config.get('kernel_size', 5),
+                n_groups=config.get('n_groups', 8),
+                cond_predict_scale=config.get('cond_predict_scale', True),
+                diffusion_step_embed_dim=config.get('diffusion_step_embed_dim', 256),
+            )
+        elif network_type == 'dit':
+            # DiT (Diffusion Transformer) architecture
+            diffusion_def = DiT1D(
+                action_dim=action_dim,
+                hidden_size=config.get('dit_hidden_size', 384),
+                depth=config.get('dit_depth', 12),
+                num_heads=config.get('dit_num_heads', 6),
+                mlp_ratio=config.get('dit_mlp_ratio', 4.0),
+                patch_size=config.get('dit_patch_size', 4),
+                learn_sigma=False,
+            )
+        else:
+            raise ValueError(f"Unknown network_type: {network_type}. Choose 'unet' or 'dit'.")
 
         # Example inputs for initialization
         ex_noisy_actions = jnp.zeros((1, horizon, action_dim))
@@ -338,8 +365,8 @@ class DiffusionGCBCAgent(flax.struct.PyTreeNode):
             obs_std=jnp.ones(obs_dim * n_obs_steps),
             action_mean=jnp.zeros(action_dim),
             action_std=jnp.ones(action_dim),
-            goal_mean=jnp.zeros(goal_dim),
-            goal_std=jnp.ones(goal_dim),
+            goal_mean=jnp.zeros(waypoint_dim * num_waypoints),
+            goal_std=jnp.ones(waypoint_dim * num_waypoints),
         )
 
         return cls(
@@ -376,15 +403,28 @@ def get_config():
             beta_schedule='squaredcos_cap_v2',
             prediction_type='epsilon',
 
-            # Network architecture
+            # Network architecture: 'unet' or 'dit'
+            network_type='unet',
+
+            # U-Net architecture (used when network_type='unet')
             down_dims=(256, 512, 1024),
             kernel_size=5,
             n_groups=8,
             cond_predict_scale=True,
             diffusion_step_embed_dim=256,
 
-            # Goal conditioning
-            goal_dim=2,  # x,y only (first 2 elements of obs)
+            # DiT architecture (used when network_type='dit')
+            dit_hidden_size=384,    # Transformer hidden dimension
+            dit_depth=12,           # Number of transformer blocks
+            dit_num_heads=6,        # Number of attention heads
+            dit_mlp_ratio=4.0,      # MLP hidden dim = hidden_size * mlp_ratio
+            dit_patch_size=4,       # Patch size (horizon must be divisible by this)
+
+            # Waypoint conditioning
+            # Set num_waypoints > 1 to condition on multiple trajectory points
+            # Waypoints are uniformly distributed from current state to goal
+            waypoint_dim=2,     # Dimension per waypoint (2 for x,y coordinates)
+            num_waypoints=1,    # Number of waypoints (1 = single goal, 3+ = trajectory conditioning)
 
             # Action output
             return_all_actions=False,  # Return only first action for eval compatibility

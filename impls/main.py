@@ -11,7 +11,7 @@ import wandb
 from absl import app, flags
 from agents import agents
 from ml_collections import config_flags
-from utils.datasets import Dataset, DiffusionGCDataset, GCDataset, HGCDataset
+from utils.datasets import Dataset, DiffusionGCDataset, FlowGCDataset, GCDataset, HGCDataset
 from utils.env_utils import make_env_and_datasets
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_agent, save_agent
@@ -62,6 +62,7 @@ def main(_):
         'GCDataset': GCDataset,
         'HGCDataset': HGCDataset,
         'DiffusionGCDataset': DiffusionGCDataset,
+        'FlowGCDataset': FlowGCDataset,
     }[config['dataset_class']]
     train_dataset = dataset_class(Dataset.create(**train_dataset), config)
     if val_dataset is not None:
@@ -85,7 +86,7 @@ def main(_):
     )
 
     # Initialize normalizer for diffusion agent
-    if config.get('agent_name') == 'diffusion_gcbc':
+    if config.get('agent_name') == 'diffusion_gcbc' or config.get('agent_name') == 'flow_gcbc':
         from utils.diffusion_utils import DiffusionNormalizer
         normalizer = DiffusionNormalizer.create_from_dataset(train_dataset.dataset, config)
         agent = agent.replace(normalizer=normalizer)

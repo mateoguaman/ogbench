@@ -59,6 +59,7 @@ class Dataset(FrozenDict):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.size = get_size(self._dict)
+        print(f"Dataset size: {self.size}")
         if 'valids' in self._dict:
             (self.valid_idxs,) = np.nonzero(self['valids'] > 0)
 
@@ -407,12 +408,13 @@ class DiffusionGCDataset(GCDataset):
     This class extends GCDataset to provide:
     - Observation history sequences for temporal conditioning
     - Action sequences (chunks) for diffusion policy prediction
-    - Goals extracted as x,y coordinates only
+    - Waypoints uniformly distributed along trajectory to goal
 
     It reads the following additional keys from the config:
     - n_obs_steps: Number of observation history steps.
     - horizon: Action prediction horizon.
-    - goal_dim: Dimension of goal (default 2 for x,y).
+    - waypoint_dim: Dimension per waypoint (default 2 for x,y).
+    - num_waypoints: Number of waypoints to condition on (default 1).
     """
 
     def sample(self, batch_size, idxs=None, evaluation=False):
@@ -427,23 +429,20 @@ class DiffusionGCDataset(GCDataset):
             Batch dict with additional keys:
             - obs_history: (batch, n_obs_steps, obs_dim) observation sequences
             - action_sequences: (batch, horizon, action_dim) future action trajectories
-            - actor_goals: (batch, goal_dim) x,y goal coordinates
+            - waypoints: (batch, num_waypoints, waypoint_dim) uniformly distributed trajectory waypoints
+            - actor_goals: (batch, waypoint_dim) final goal (for backward compatibility)
         """
-        # Get base batch from parent
-        batch = super().sample(batch_size, idxs, evaluation)
-
-        # Get the indices used (if not provided, we need to track them)
+        # Get the indices first if not provided
         if idxs is None:
-            # We need to sample new indices to know what was used
-            # But parent already sampled, so we'll use the batch directly
-            # For action sequences, we need the indices
             idxs = self.dataset.get_random_idxs(batch_size)
-            # Re-sample the base batch with these indices
-            batch = super().sample(batch_size, idxs, evaluation)
+
+        # Get base batch from parent with known indices
+        batch = super().sample(batch_size, idxs, evaluation)
 
         n_obs_steps = self.config.get('n_obs_steps', 1)
         horizon = self.config.get('horizon', 16)
-        goal_dim = self.config.get('goal_dim', 2)
+        waypoint_dim = self.config.get('waypoint_dim', 2)
+        num_waypoints = self.config.get('num_waypoints', 1)
 
         # Get observation history
         if n_obs_steps > 1:
@@ -455,10 +454,20 @@ class DiffusionGCDataset(GCDataset):
         # Get action sequences
         batch['action_sequences'] = self.get_action_sequences(idxs, horizon)
 
-        # Override actor_goals to be x,y only (first goal_dim dimensions)
-        # Note: parent class sets actor_goals from get_observations(actor_goal_idxs)
-        # We keep the full observation for value_goals but truncate for actor_goals
-        batch['actor_goals'] = batch['actor_goals'][:, :goal_dim] if batch['actor_goals'].ndim > 1 else batch['actor_goals']
+        # Sample actor goal indices (already done in parent)
+        actor_goal_idxs = self.sample_goals(
+            idxs,
+            self.config['actor_p_curgoal'],
+            self.config['actor_p_trajgoal'],
+            self.config['actor_p_randomgoal'],
+            self.config['actor_geom_sample'],
+        )
+
+        # Generate waypoints uniformly distributed from current state to goal
+        batch['waypoints'] = self.get_waypoints(idxs, actor_goal_idxs, num_waypoints, waypoint_dim)
+
+        # Override actor_goals to be x,y only (first waypoint_dim dimensions) for backward compatibility
+        batch['actor_goals'] = batch['actor_goals'][:, :waypoint_dim] if batch['actor_goals'].ndim > 1 else batch['actor_goals']
 
         return batch
 
@@ -474,8 +483,6 @@ class DiffusionGCDataset(GCDataset):
         Returns:
             Array of shape (batch, n_steps, obs_dim).
         """
-        batch_size = len(idxs)
-
         # Get initial state indices for each trajectory
         initial_state_idxs = self.initial_locs[np.searchsorted(self.initial_locs, idxs, side='right') - 1]
 
@@ -516,3 +523,40 @@ class DiffusionGCDataset(GCDataset):
 
         # Stack along new axis: (batch, horizon, action_dim)
         return np.stack(action_sequences, axis=1)
+
+    def get_waypoints(self, idxs, goal_idxs, num_waypoints, waypoint_dim):
+        """Get waypoints uniformly distributed along trajectory from current state to goal.
+
+        The last waypoint is always the goal. Waypoints are uniformly spaced in trajectory index space.
+
+        Args:
+            idxs: Current state indices (batch_size,).
+            goal_idxs: Goal state indices (batch_size,).
+            num_waypoints: Number of waypoints to generate.
+            waypoint_dim: Dimension per waypoint (e.g., 2 for x,y).
+
+        Returns:
+            Array of shape (batch_size, num_waypoints, waypoint_dim).
+        """
+        waypoints_list = []
+
+        for i in range(num_waypoints):
+            # Linearly interpolate indices from current to goal
+            # i=0 -> closest to current, i=num_waypoints-1 -> goal
+            alpha = (i + 1) / num_waypoints  # Progress from current (0) to goal (1)
+            waypoint_idxs = np.round(idxs * (1 - alpha) + goal_idxs * alpha).astype(int)
+
+            # Get observations at waypoint indices and extract first waypoint_dim coordinates
+            waypoint_obs = jax.tree_util.tree_map(
+                lambda arr: arr[waypoint_idxs],
+                self.dataset['observations']
+            )
+            waypoints_list.append(waypoint_obs[:, :waypoint_dim])
+
+        # Stack along waypoint axis: (batch, num_waypoints, waypoint_dim)
+        return np.stack(waypoints_list, axis=1)
+
+
+@dataclasses.dataclass
+class FlowGCDataset(DiffusionGCDataset):
+    """Alias of DiffusionGCDataset for flow-matching agents."""

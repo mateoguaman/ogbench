@@ -1,7 +1,8 @@
 """Flow Matching Goal-Conditioned Behavioral Cloning (GCBC) agent.
 
 This agent uses flow matching to generate action sequences conditioned on
-observations and x,y goal coordinates, following the pi0 paper approach.
+observations and waypoint coordinates (x,y), following the pi0 paper approach.
+Supports conditioning on multiple trajectory waypoints for path-following tasks.
 
 Flow matching learns a velocity field that transports samples from noise to data
 via optimal transport paths, offering simpler training and faster inference
@@ -19,6 +20,7 @@ import jax.numpy as jnp
 import ml_collections
 import optax
 from utils.diffusion_networks import ConditionalUnet1D
+from utils.dit_networks import DiT1D
 from utils.flow_matching_utils import FlowMatchingSchedule
 from utils.diffusion_utils import DiffusionNormalizer
 from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
@@ -28,7 +30,7 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
     """Flow matching goal-conditioned behavioral cloning agent.
 
     This agent learns a velocity field to transport noise to action sequences
-    conditioned on observation history and x,y goal coordinates.
+    conditioned on observation history and multiple trajectory waypoints (x,y coordinates each).
     """
 
     rng: Any
@@ -71,16 +73,19 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
             # Single action - expand to sequence
             actions = batch['actions'][:, None, :]  # (batch, 1, action_dim)
 
-        # Get goals (x,y only)
-        goals = batch['actor_goals'][:, :self.config['goal_dim']]
+
+        # Multiple waypoints: (batch, num_waypoints, 2)
+        waypoints = batch['waypoints']
+        # Flatten waypoints: (batch, num_waypoints * 2)
+        waypoints_flat = waypoints.reshape(batch_size, -1)
 
         # Normalize
         obs_norm = self.normalizer.normalize_obs(obs_flat)
-        goals_norm = self.normalizer.normalize_goal(goals)
+        waypoints_norm = self.normalizer.normalize_goal(waypoints_flat)
         actions_norm = self.normalizer.normalize_action(actions)  # x_1
 
-        # Build global conditioning: concat(obs_flat, goal_xy)
-        global_cond = jnp.concatenate([obs_norm, goals_norm], axis=-1)
+        # Build global conditioning: concat(obs_flat, waypoints_flat)
+        global_cond = jnp.concatenate([obs_norm, waypoints_norm], axis=-1)
 
         # Sample random timesteps τ ∈ [0, 1)
         batch_size = actions.shape[0]
@@ -127,6 +132,7 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
         loss, flow_info = self.flow_loss(batch, grad_params, flow_rng)
         for k, v in flow_info.items():
             info[f'flow/{k}'] = v
+        info['loss'] = loss
 
         return loss, info
 
@@ -197,19 +203,21 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
         # Flatten observation (assuming single obs, no history for now at inference)
         obs_flat = observations
 
-        # Extract x,y goal
-        if goals is not None:
-            goal_xy = goals[:, :self.config['goal_dim']]
+        if goals.shape[-1] == self.config['waypoint_dim']:
+            # Single waypoint (backward compatibility)
+            waypoints_flat = goals
         else:
-            # Default to zeros if no goal provided
-            goal_xy = jnp.zeros((batch_size, self.config['goal_dim']))
+            # Multiple waypoints: reshape to (batch, num_waypoints * waypoint_dim)
+            num_waypoints = self.config.get('num_waypoints')
+            raise ValueError(f"Multiple waypoints not supported for sampling. Got {goals.shape[-1]} waypoints, expected {num_waypoints*self.config['waypoint_dim']}")
+            waypoints_flat = goals[:, :num_waypoints*self.config['waypoint_dim']]
 
         # Normalize
         obs_norm = self.normalizer.normalize_obs(obs_flat)
-        goal_norm = self.normalizer.normalize_goal(goal_xy)
+        waypoints_norm = self.normalizer.normalize_goal(waypoints_flat)
 
         # Build global conditioning
-        global_cond = jnp.concatenate([obs_norm, goal_norm], axis=-1)
+        global_cond = jnp.concatenate([obs_norm, waypoints_norm], axis=-1)
 
         # Determine number of inference steps
         if num_inference_steps is None:
@@ -217,8 +225,9 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
 
         # Start from noise (τ=0)
         if seed is not None:
-            x = jax.random.normal(seed, (batch_size, horizon, action_dim)) * temperature
+            x = jax.random.normal(seed, (batch_size, horizon, action_dim))
         else:
+            print("No seed provided for sampling")
             # Deterministic initialization for reproducibility
             x = jnp.zeros((batch_size, horizon, action_dim))
 
@@ -294,27 +303,48 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
         # Infer dimensions
         obs_dim = ex_observations.shape[-1]
         action_dim = ex_actions.shape[-1]
-        goal_dim = config.get('goal_dim', 2)
+        waypoint_dim = config.get('waypoint_dim', 2)  # x,y per waypoint
+        num_waypoints = config.get('num_waypoints', 1)  # Number of trajectory points
         n_obs_steps = config.get('n_obs_steps', 1)
         horizon = config.get('horizon', 16)
 
-        # Store action_dim in config for sample_actions
+        # Store dims in config for sample_actions
         config = dict(config)
         config['action_dim'] = action_dim
         config['obs_dim'] = obs_dim
+        config['waypoint_dim'] = waypoint_dim
+        config['num_waypoints'] = num_waypoints
 
-        # Global conditioning dimension: flattened obs history + goal
-        global_cond_dim = obs_dim * n_obs_steps + goal_dim
+        global_cond_dim = obs_dim * n_obs_steps + waypoint_dim * num_waypoints
 
-        # Create flow network (same architecture as diffusion, but predicts velocity)
-        flow_def = ConditionalUnet1D(
-            action_dim=action_dim,
-            down_dims=tuple(config.get('down_dims', (256, 512, 1024))),
-            kernel_size=config.get('kernel_size', 5),
-            n_groups=config.get('n_groups', 8),
-            cond_predict_scale=config.get('cond_predict_scale', True),
-            diffusion_step_embed_dim=config.get('flow_step_embed_dim', 256),
-        )
+        # Create flow network (supports UNet or DiT architectures)
+        network_type = config.get('network_type', 'unet')
+
+        if network_type == 'unet':
+            # Original U-Net architecture
+            flow_def = ConditionalUnet1D(
+                action_dim=action_dim,
+                down_dims=tuple(config.get('down_dims', (256, 512, 1024))),
+                kernel_size=config.get('kernel_size', 5),
+                n_groups=config.get('n_groups', 8),
+                cond_predict_scale=config.get('cond_predict_scale', True),
+                diffusion_step_embed_dim=config.get('flow_step_embed_dim', 256),
+            )
+        elif network_type == 'dit':
+            # DiT (Diffusion Transformer) architecture
+            flow_def = DiT1D(
+                action_dim=action_dim,
+                hidden_size=config.get('dit_hidden_size', 384),
+                depth=config.get('dit_depth', 12),
+                num_heads=config.get('dit_num_heads', 6),
+                mlp_ratio=config.get('dit_mlp_ratio', 4.0),
+                patch_size=config.get('dit_patch_size', 4),
+                learn_sigma=False,  # Not used in flow matching
+            )
+        else:
+            raise ValueError(f"Unknown network_type: {network_type}. Choose 'unet' or 'dit'.")
+
+        print(f"Flow network: {flow_def}")
 
         # Example inputs for initialization
         ex_noisy_actions = jnp.zeros((1, horizon, action_dim))
@@ -345,6 +375,13 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
         # Create flow matching schedule
         flow_schedule = FlowMatchingSchedule.create(
             num_timesteps=config.get('num_train_timesteps', 100),
+            timestep_sampler=config.get('timestep_sampler', 'beta'),
+            logit_normal_loc=config.get('logit_normal_loc', 0.0),
+            logit_normal_scale=config.get('logit_normal_scale', 1.0),
+            mode_scale=config.get('mode_scale', 1.0),
+            beta_alpha=config.get('beta_alpha', 1.5),
+            beta_beta=config.get('beta_beta', 1.0),
+            beta_s=config.get('beta_s', 0.999),
         )
 
         # Create normalizer (will be properly initialized by main.py with dataset stats)
@@ -354,8 +391,8 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
             obs_std=jnp.ones(obs_dim * n_obs_steps),
             action_mean=jnp.zeros(action_dim),
             action_std=jnp.ones(action_dim),
-            goal_mean=jnp.zeros(goal_dim),
-            goal_std=jnp.ones(goal_dim),
+            goal_mean=jnp.zeros(waypoint_dim * num_waypoints),
+            goal_std=jnp.ones(waypoint_dim * num_waypoints),
         )
 
         return cls(
@@ -377,7 +414,7 @@ def get_config():
             # Optimization
             lr=1e-4,
             weight_decay=1e-6,
-            batch_size=256,
+            batch_size=512,
             use_ema=True,
             ema_decay=0.75,
 
@@ -386,25 +423,50 @@ def get_config():
             n_obs_steps=1,      # Observation history (1 = no history)
             n_action_steps=8,   # Actions to execute before replanning
 
-            # Flow matching (pi0 uses 10 inference steps)
-            num_train_timesteps=100,  # Discrete timesteps for training
-            num_inference_steps=10,   # Euler integration steps (pi0 default)
+            # Flow matching
+            num_train_timesteps=100,
+            num_inference_steps=10,
 
-            # Network architecture
+            # Timestep sampling strategy: 'uniform', 'logit_normal', 'mode', 'cosmap', or 'beta'
+            timestep_sampler='beta',
+            # Logit-normal parameters
+            logit_normal_loc=0.0,
+            logit_normal_scale=1.0,
+            # Mode sampling parameter
+            mode_scale=1.0,
+            # Beta distribution parameters (default: α=1.5, β=1.0, s=0.999)
+            beta_alpha=1.5,
+            beta_beta=1.0,
+            beta_s=0.999,
+
+            # Network architecture: 'unet' or 'dit'
+            network_type='dit',
+
+            # U-Net architecture (used when network_type='unet')
             down_dims=(256, 512, 1024),
             kernel_size=5,
             n_groups=8,
             cond_predict_scale=True,
             flow_step_embed_dim=256,
 
-            # Goal conditioning
-            goal_dim=2,  # x,y only (first 2 elements of obs)
+            # DiT architecture (used when network_type='dit')
+            dit_hidden_size=256,    # Transformer hidden dimension
+            dit_depth=12,           # Number of transformer blocks
+            dit_num_heads=16,        # Number of attention heads
+            dit_mlp_ratio=4.0,      # MLP hidden dim = hidden_size * mlp_ratio
+            dit_patch_size=4,       # Patch size (horizon must be divisible by this)
+
+            # Waypoint conditioning
+            # Set num_waypoints > 1 to condition on multiple trajectory points
+            # Waypoints are uniformly distributed from current state to goal
+            waypoint_dim=2,     # Dimension per waypoint (2 for x,y coordinates)
+            num_waypoints=1,    # Number of waypoints (1 = single goal, 3+ = trajectory conditioning)
 
             # Action output
             return_all_actions=False,  # Return only first action for eval compatibility
 
             # Dataset
-            dataset_class='DiffusionGCDataset',
+            dataset_class='FlowGCDataset',
 
             # Compatibility with GCDataset
             discount=0.99,

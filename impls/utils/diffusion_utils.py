@@ -210,14 +210,18 @@ class DiffusionNormalizer(flax.struct.PyTreeNode):
 
         Args:
             dataset: Dataset object with 'observations' and 'actions' keys.
-            config: Config dict with 'goal_dim' specifying goal dimensions.
+            config: Config dict with 'waypoint_dim' and 'num_waypoints' specifying waypoint dimensions.
+                    Falls back to 'goal_dim' for backward compatibility.
 
         Returns:
             DiffusionNormalizer instance.
         """
         observations = dataset['observations']
         actions = dataset['actions']
-        goal_dim = config.get('goal_dim', 2)
+
+        # Support both new waypoint config and legacy goal_dim
+        waypoint_dim = config.get('waypoint_dim', config.get('goal_dim', 2))
+        num_waypoints = config.get('num_waypoints', 1)
 
         # Compute statistics
         obs_mean = np.mean(observations, axis=0)
@@ -226,10 +230,15 @@ class DiffusionNormalizer(flax.struct.PyTreeNode):
         action_mean = np.mean(actions, axis=0)
         action_std = np.std(actions, axis=0) + 1e-6
 
-        # Goals are first goal_dim elements of observations
-        goals = observations[:, :goal_dim]
-        goal_mean = np.mean(goals, axis=0)
-        goal_std = np.std(goals, axis=0) + 1e-6
+        # Waypoints are first waypoint_dim elements of observations
+        # We compute statistics for a single waypoint and tile them for all waypoints
+        single_waypoint = observations[:, :waypoint_dim]
+        single_waypoint_mean = np.mean(single_waypoint, axis=0)
+        single_waypoint_std = np.std(single_waypoint, axis=0) + 1e-6
+
+        # Tile the statistics for all waypoints
+        goal_mean = np.tile(single_waypoint_mean, num_waypoints)
+        goal_std = np.tile(single_waypoint_std, num_waypoints)
 
         return cls(
             obs_mean=jnp.array(obs_mean),
