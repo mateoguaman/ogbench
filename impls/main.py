@@ -119,7 +119,7 @@ def main(_):
             train_logger.log(train_metrics, step=i)
 
         # Evaluate agent.
-        if i % FLAGS.eval_interval == 0:
+        if i == 1 or i % FLAGS.eval_interval == 0:
             if FLAGS.eval_on_cpu:
                 eval_agent = jax.device_put(agent, device=jax.devices('cpu')[0])
             else:
@@ -156,7 +156,8 @@ def main(_):
 
             if FLAGS.video_episodes > 0:
                 video = get_wandb_video(renders=renders, n_cols=num_tasks)
-                eval_metrics['video'] = video
+                if video is not None:
+                    eval_metrics['video'] = video
 
             wandb.log(eval_metrics, step=i)
             eval_logger.log(eval_metrics, step=i)

@@ -424,7 +424,7 @@ def get_config():
             # Set num_waypoints > 1 to condition on multiple trajectory points
             # Waypoints are uniformly distributed from current state to goal
             waypoint_dim=2,     # Dimension per waypoint (2 for x,y coordinates)
-            num_waypoints=1,    # Number of waypoints (1 = single goal, 3+ = trajectory conditioning)
+            num_waypoints=3,    # Number of waypoints (1 = single goal, 3+ = trajectory conditioning)
 
             # Action output
             return_all_actions=False,  # Return only first action for eval compatibility

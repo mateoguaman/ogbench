@@ -88,10 +88,32 @@ def evaluate(
             kwargs = {}
             if has_inference_steps and eval_inference_steps is not None:
                 kwargs['num_inference_steps'] = eval_inference_steps
-            
+
+            # Generate waypoints for agents that support multiple waypoints
+            waypoint_dim = config.get('waypoint_dim', 2)
+            num_waypoints = config.get('num_waypoints', 1)
+
+            if num_waypoints > 1 and goal is not None:
+                # Extract current and goal coordinates
+                current_coords = observation[:waypoint_dim]
+                goal_coords = goal[:waypoint_dim]
+
+                # Generate intermediate waypoints via linear interpolation
+                waypoints_list = []
+                for i in range(num_waypoints):
+                    alpha = (i + 1) / num_waypoints
+                    waypoint = (1 - alpha) * current_coords + alpha * goal_coords
+                    waypoints_list.append(waypoint)
+
+                # Stack and flatten waypoints: (num_waypoints * waypoint_dim,)
+                goals_with_waypoints = np.concatenate(waypoints_list)
+            else:
+                # Single waypoint or no goal: use only the coordinate dimensions
+                goals_with_waypoints = goal[:waypoint_dim] if goal is not None else None
+
             action = actor_fn(
                 observations=observation,
-                goals=goal,
+                goals=goals_with_waypoints,
                 temperature=eval_temperature,
                 **kwargs
             )

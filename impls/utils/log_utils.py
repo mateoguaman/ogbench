@@ -122,6 +122,10 @@ def get_wandb_video(renders=None, n_cols=None, fps=15):
         renders: List of videos. Each video should be a numpy array of shape (t, h, w, c).
         n_cols: Number of columns for the reshaped video. If None, it is set to the square root of the number of videos.
     """
+    # Return None if renders is empty or all renders are empty.
+    if not renders or all(len(render) == 0 for render in renders):
+        return None
+
     # Pad videos to the same length.
     max_length = max([len(render) for render in renders])
     for i, render in enumerate(renders):

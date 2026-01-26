@@ -223,13 +223,8 @@ class FlowGCBCAgent(flax.struct.PyTreeNode):
         if num_inference_steps is None:
             num_inference_steps = self.config['num_inference_steps']
 
-        # Start from noise (τ=0)
-        if seed is not None:
-            x = jax.random.normal(seed, (batch_size, horizon, action_dim))
-        else:
-            print("No seed provided for sampling")
-            # Deterministic initialization for reproducibility
-            x = jnp.zeros((batch_size, horizon, action_dim))
+
+        x = jax.random.normal(seed, (batch_size, horizon, action_dim))
 
         # Euler integration from τ=0 to τ=1
         delta_tau = 1.0 / num_inference_steps
@@ -416,7 +411,7 @@ def get_config():
             weight_decay=1e-6,
             batch_size=512,
             use_ema=True,
-            ema_decay=0.75,
+            ema_decay=0.99,
 
             # Temporal structure
             horizon=16,         # Action prediction horizon
@@ -424,8 +419,8 @@ def get_config():
             n_action_steps=8,   # Actions to execute before replanning
 
             # Flow matching
-            num_train_timesteps=100,
-            num_inference_steps=10,
+            num_train_timesteps=1000,
+            num_inference_steps=100,
 
             # Timestep sampling strategy: 'uniform', 'logit_normal', 'mode', 'cosmap', or 'beta'
             timestep_sampler='beta',
@@ -450,8 +445,8 @@ def get_config():
             flow_step_embed_dim=256,
 
             # DiT architecture (used when network_type='dit')
-            dit_hidden_size=256,    # Transformer hidden dimension
-            dit_depth=12,           # Number of transformer blocks
+            dit_hidden_size=512,    # Transformer hidden dimension
+            dit_depth=14,           # Number of transformer blocks
             dit_num_heads=16,        # Number of attention heads
             dit_mlp_ratio=4.0,      # MLP hidden dim = hidden_size * mlp_ratio
             dit_patch_size=4,       # Patch size (horizon must be divisible by this)
